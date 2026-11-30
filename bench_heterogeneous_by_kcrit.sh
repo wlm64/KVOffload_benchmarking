@@ -23,7 +23,7 @@ set -Eeuo pipefail
 # =================== CONFIGURATION ====================
 REQUEST_RATES=("inf")          # e.g. ("10" "25" "50")
 DATASETS=("sharegpt")          # sharegpt, mooncake, narrativeqa, docfinqa
-BETAS=("0.5" "1" "2" "5" "10")
+BETAS=( "1" "5" "10")
 RUNS=(1 2 3 4 5)
 
 MODEL_KEY="qwen235b"           # must exist in generator MODELS
