@@ -2,10 +2,10 @@
 
 # Define parameter sweeps
 models=("Qwen/Qwen3-235B-A22B-Instruct-2507") # "Qwen/Qwen3-235B-A22B-Instruct-2507" "deepseek-ai/DeepSeek-V2")
-context_tokens=("128" "256" "512")
+context_tokens=("0" "128" "256" "1024" "4096" "16384" "32768")
 prefill_tokens=("64" "128" "256" "512" "1024" "2048")
 DATASET="custom"
-NUM_PROMPTS=500
+NUM_PROMPTS=300
 OUTPUT_LEN=1
 
 # Iterate over request rates
@@ -26,6 +26,7 @@ for MODEL in "${models[@]}"; do
                 --result-filename "benchmark_results_rate_${context}_${prefill}.log" \
                 --custom-output-len "$OUTPUT_LEN" \
                 --percentile-metrics "ttft" \
+                --max-concurrency 50 \
                 --metric-percentiles ".1,1,2.3,15.9,50,84.1,97.7,99,.1" \
                 --save-result \
                 --save-detailed
