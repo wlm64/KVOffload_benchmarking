@@ -23,6 +23,11 @@ counts and prefix-cache hits if physical fidelity matters.
 
 import argparse
 import json
+import os
+import shutil
+import sys
+import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -110,11 +115,28 @@ def write_jsonl(path, items):
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
 
 
+def beta_id(beta):
+    return f"{beta:g}".replace(".", "p")
+
+
+def get_betas(args):
+    if args.betas is None:
+        betas = [args.beta]
+    else:
+        betas = [float(x.strip()) for x in args.betas.split(",") if x.strip()]
+    if not betas or any(not np.isfinite(b) or b < 0 for b in betas):
+        raise ValueError("--beta / --betas must contain finite nonnegative numbers")
+    if len({beta_id(b) for b in betas}) != len(betas):
+        raise ValueError("Duplicate beta values after filename normalization")
+    return betas
+
+
 def run(args):
     input_path = Path(args.csv_path or DATASETS[args.dataset])
     model = MODELS[args.model]
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    betas = get_betas(args)
 
     df = pd.read_csv(input_path)
     required = {"context_tokens", "question_tokens"}
@@ -125,11 +147,9 @@ def run(args):
     df["question_tokens"] = pd.to_numeric(df["question_tokens"], errors="coerce")
     df = df.dropna(subset=["context_tokens", "question_tokens"])
     df = df[(df["context_tokens"] >= 0) & (df["question_tokens"] > 0)]
-
     if len(df) < args.N:
         raise ValueError(f"Requested {args.N} samples but {input_path} has only {len(df)} valid rows")
 
-    # Keep original order of operations: sample N first, then skip overlong samples.
     sampled = df.sample(n=args.N, replace=False, random_state=args.seed)
     sampled = sampled[
         (sampled["context_tokens"] + sampled["question_tokens"]) < args.max_context_tokens
@@ -137,72 +157,133 @@ def run(args):
     sampled["K"] = sampled["context_tokens"].astype(int)
     sampled["T"] = sampled["question_tokens"].astype(int)
     sampled = sampled[sampled["T"] > 0].copy()
-
     sampled["kappa_ratio"] = sampled["K"] / sampled["T"]
     sampled["kappa_crit"] = kappa_crit(
         sampled["T"].to_numpy(), model, args.compute_tflops, args.bandwidth_gbps
     )
-    sampled["threshold"] = args.beta * sampled["kappa_crit"]
-    # For beta=0: explicitly route ALL requests to memory; avoid 0*inf => NaN.
-    if args.beta == 0:
-        sampled["threshold"] = 0.0
-    sampled["tier"] = np.where(
-        sampled["kappa_ratio"] >= sampled["threshold"], "memory", "compute"
-    )
+
+    n = len(sampled)
+    print(f"Input: {input_path} | model: {args.model} ({model['hf_id']})", flush=True)
+    print(f"B200 model: {args.compute_tflops:g} TFLOP/s; {args.bandwidth_gbps:g} GB/s", flush=True)
+    print(f"Samples retained: {n}/{args.N}; betas={betas}", flush=True)
+    if n:
+        print(f"Max K={sampled['K'].max():,}; Max T={sampled['T'].max():,}; "
+              f"Total K={sampled['K'].sum():,}; Total T={sampled['T'].sum():,}", flush=True)
+    print("Generating text ONCE and streaming it to all beta splits...", flush=True)
+
+    k_ratio = sampled["kappa_ratio"].to_numpy()
+    kcrit = sampled["kappa_crit"].to_numpy()
+    is_memory = {}
+    counts = {}
+    paths = {}
+    for beta in betas:
+        threshold = np.zeros(n) if beta == 0 else beta * kcrit
+        mask = k_ratio >= threshold
+        is_memory[beta] = mask
+        counts[beta] = (int((~mask).sum()), int(mask.sum()))
+        base = out_dir / f"synthetic_prompts_{args.dataset}_{args.model}_beta_{beta_id(beta)}"
+        paths[beta] = {
+            "all": Path(f"{base}.jsonl"),
+            "compute": Path(f"{base}_compute.jsonl"),
+            "memory": Path(f"{base}_memory.jsonl"),
+            "classification": Path(f"{base}_classification.csv"),
+        }
+
+        # Write a classification CSV for each beta; this is inexpensive compared
+        # with constructing long synthetic prompt text.
+        report = sampled[["K", "T", "kappa_ratio", "kappa_crit"]].copy()
+        report["threshold"] = threshold
+        report["tier"] = np.where(mask, "memory", "compute")
+        path = paths[beta]["classification"]
+        tmp = path.with_name(path.name + ".tmp")
+        report.to_csv(tmp, index=False)
+        os.replace(tmp, path)
+        c, m = counts[beta]
+        print(f"  beta={beta:g}: compute={c} ({c/max(n,1):.1%}), "
+              f"memory={m} ({m/max(n,1):.1%})", flush=True)
 
     rng = np.random.default_rng(args.seed)
-    all_prompts, compute_prompts, memory_prompts = [], [], []
-    for row in sampled.itertuples(index=False):
-        item = {"prompt": make_prompt(int(row.K), int(row.T), rng)}
-        all_prompts.append(item)
-        if row.tier == "memory":
-            memory_prompts.append(item)
-        else:
-            compute_prompts.append(item)
+    first_beta = betas[0]
+    produced = []
+    started = time.monotonic()
+    try:
+        with ExitStack() as stack:
+            writers = {}
+            for beta in betas:
+                writers[beta] = {}
+                for kind in ("compute", "memory"):
+                    target = paths[beta][kind]
+                    tmp = target.with_name(target.name + ".tmp")
+                    writers[beta][kind] = stack.enter_context(tmp.open("w", encoding="utf-8"))
+                    produced.append((tmp, target))
+            target = paths[first_beta]["all"]
+            tmp = target.with_name(target.name + ".tmp")
+            full_writer = stack.enter_context(tmp.open("w", encoding="utf-8"))
+            produced.append((tmp, target))
 
-    beta_str = f"{args.beta:g}".replace(".", "p")
-    base = f"synthetic_prompts_{args.dataset}_{args.model}_beta_{beta_str}"
-    all_path = out_dir / f"{base}.jsonl"
-    compute_path = out_dir / f"{base}_compute.jsonl"
-    memory_path = out_dir / f"{base}_memory.jsonl"
-    summary_path = out_dir / f"{base}_classification.csv"
-    write_jsonl(all_path, all_prompts)
-    write_jsonl(compute_path, compute_prompts)
-    write_jsonl(memory_path, memory_prompts)
-    sampled[["K", "T", "kappa_ratio", "kappa_crit", "threshold", "tier"]].to_csv(
-        summary_path, index=False
-    )
+            for i, row in enumerate(sampled.itertuples(index=False)):
+                # Don't retain every generated prompt in large Python lists.
+                line = json.dumps({"prompt": make_prompt(int(row.K), int(row.T), rng)},
+                                  ensure_ascii=False) + "\n"
+                full_writer.write(line)
+                for beta in betas:
+                    kind = "memory" if is_memory[beta][i] else "compute"
+                    writers[beta][kind].write(line)
+                if args.progress_every and ((i + 1) % args.progress_every == 0 or i + 1 == n):
+                    print(f"  generated {i+1:,}/{n:,} prompts "
+                          f"({time.monotonic() - started:.1f}s elapsed)", flush=True)
 
-    n = len(all_prompts)
-    print(f"Input: {input_path} | model: {args.model} ({model['hf_id']})")
-    print(f"B200 model: {args.compute_tflops:g} TFLOP/s; {args.bandwidth_gbps:g} GB/s")
-    print(f"Routing: K/T >= {args.beta:g} * kappa_crit(T) -> memory (H200)")
-    print(f"Samples retained: {n}/{args.N}")
-    print(f"Compute (B200): {len(compute_prompts)} ({len(compute_prompts)/n:.1%})" if n else "Compute: 0")
-    print(f"Memory  (H200): {len(memory_prompts)} ({len(memory_prompts)/n:.1%})" if n else "Memory: 0")
-    print(f"Wrote: {all_path}\n       {compute_path}\n       {memory_path}\n       {summary_path}")
+        # A completed file appears only after its writer has closed successfully.
+        for tmp, target in produced:
+            os.replace(tmp, target)
+        # The unsplit prompt list is identical for every beta: use hardlinks to
+        # avoid writing N copies of a potentially huge file. Fall back to copy
+        # if a filesystem does not allow hardlinks.
+        all_source = paths[first_beta]["all"]
+        for beta in betas[1:]:
+            destination = paths[beta]["all"]
+            destination.unlink(missing_ok=True)
+            try:
+                os.link(all_source, destination)
+            except OSError:
+                shutil.copyfile(all_source, destination)
+    except BaseException:
+        for tmp, _ in produced:
+            tmp.unlink(missing_ok=True)
+        raise
 
+    print(f"Completed {n:,} prompts across {len(betas)} beta thresholds in "
+          f"{time.monotonic() - started:.1f}s", flush=True)
+    for beta in betas:
+        print(f"  beta={beta:g}: " + ", ".join(str(p) for p in paths[beta].values()), flush=True)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", choices=DATASETS, default="sharegpt")
     parser.add_argument("--csv-path", default=None, help="Override the dataset CSV path")
     parser.add_argument("--model", choices=MODELS, default="qwen235b", help="Choose model-specific parameters")
-    parser.add_argument("--beta", type=float, default=1.0, help="Multiple of per-request B200 kappa_crit(T)")
+    parser.add_argument("--beta", type=float, default=1.0, help="Single multiple of per-request B200 kappa_crit(T)")
+    parser.add_argument("--betas", default=None, help="Comma-separated beta sweep, e.g. 0.5,1,2,5,10 (prompts generated only once)")
+    parser.add_argument("--progress-every", type=int, default=100, help="Print progress every N generated prompts (0 disables)")
     parser.add_argument("--N", type=int, default=5000, help="Number of CSV rows to sample before length filtering")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--compute-tflops", type=float, default=4500.0,
                         help="B200 modeled compute throughput in TFLOP/s (default 4500)")
-    parser.add_argument("--bandwidth-gbps", type=float, default=32,
+    parser.add_argument("--bandwidth-gbps", type=float, default=64.0,
                         help="B200 unidirectional KV-loading bandwidth in GB/s (default 64)")
-    parser.add_argument("--max-context-tokens", type=int, default=262144)
+    parser.add_argument("--max-context-tokens", type=int, default=131072)
     parser.add_argument("--output-dir", default=".")
     args = parser.parse_args()
     if not np.isfinite(args.beta) or args.beta < 0:
         parser.error("--beta must be a nonnegative finite number")
+    if args.progress_every < 0:
+        parser.error("--progress-every must be nonnegative")
     if args.N <= 0 or args.compute_tflops <= 0 or args.bandwidth_gbps <= 0:
         parser.error("--N, --compute-tflops, and --bandwidth-gbps must be positive")
-    run(args)
+    try:
+        run(args)
+    except ValueError as e:
+        parser.error(str(e))
 
 if __name__ == "__main__":
     main()

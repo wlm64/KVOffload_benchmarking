@@ -22,9 +22,9 @@ set -Eeuo pipefail
 
 # =================== CONFIGURATION ====================
 REQUEST_RATES=("inf")          # e.g. ("10" "25" "50")
-DATASETS=("sharegpt")          # sharegpt, mooncake, narrativeqa, docfinqa
+DATASETS=("mooncake")          # sharegpt, mooncake, narrativeqa, docfinqa
 BETAS=( "1" "5" "10")
-RUNS=(1 2 3 4 5)
+RUNS=(1 2)
 
 MODEL_KEY="qwen235b"           # must exist in generator MODELS
 GPU_TIER=""                    # REQUIRED: --gpu H200 or --gpu B200
@@ -35,7 +35,7 @@ COMPUTE_TFLOPS=4500          # B200 model used for routing threshold
 BANDWIDTH_GBPS=30            # B200 host->GPU bandwidth used for routing threshold
 PROMPT_GENERATOR="./split_prompts_by_kcrit.py"
 PROMPT_DIR="./synthetic_prompts"
-LOG_ROOT="./logs"
+LOG_ROOT="./logs2"
 SERVER_BASE_URL="http://127.0.0.1:8000"
 SCHEDULER_LOG_SRC="/home/ec2-user/test_scheduler_trace.log"
 GENERATE_PROMPTS=1

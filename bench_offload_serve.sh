@@ -1,17 +1,17 @@
 #!/bin/bash
 
 # Define parameter sweeps
-models=("Qwen/Qwen3-235B-A22B-Instruct-2507") # "Qwen/Qwen3-235B-A22B-Instruct-2507" "deepseek-ai/DeepSeek-V2")
+models=("meta-llama/Llama-3.1-70B-Instruct") # "Qwen/Qwen3-235B-A22B-Instruct-2507" "deepseek-ai/DeepSeek-V2")
 context_tokens=("0" "128" "256" "1024" "4096" "16384" "32768")
 prefill_tokens=("64" "128" "256" "512" "1024" "2048")
 DATASET="custom"
-NUM_PROMPTS=300
+NUM_PROMPTS=250
 OUTPUT_LEN=1
 
 # Iterate over request rates
 for MODEL in "${models[@]}"; do
     # Base log directory
-    LOG_DIR="kv_offload_serve/${MODEL}/"
+    LOG_DIR="kv_offload_serve_H200/${MODEL}/"
     mkdir -p "$LOG_DIR"
 
     for context in "${context_tokens[@]}"; do
