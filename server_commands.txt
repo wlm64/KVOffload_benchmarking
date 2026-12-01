@@ -42,3 +42,19 @@ PYTHONHASHSEED=123 vllm serve Qwen/Qwen3-235B-A22B-Instruct-2507 \
     --max-model-len 131072 \
     --gpu-memory-utilization 0.90 \
     --tensor-parallel-size 8
+
+PYTHONHASHSEED=123 vllm serve meta-llama/Llama-3.1-70B-Instruct \
+    --no-enable-prefix-caching \
+    --kv-transfer-config '{
+        "kv_connector": "LMCacheMPConnector",
+        "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "lmcache.mp.host": "grpc://127.0.0.1",
+            "lmcache.mp.port": 5556
+        }
+    }' \
+    --max-num-batched-tokens 32768 \
+    --max-model-len 131072 \
+    --gpu-memory-utilization 0.90 \
+    --tensor-parallel-size 8
