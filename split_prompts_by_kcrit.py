@@ -271,7 +271,7 @@ def main():
                         help="B200 modeled compute throughput in TFLOP/s (default 4500)")
     parser.add_argument("--bandwidth-gbps", type=float, default=64.0,
                         help="B200 unidirectional KV-loading bandwidth in GB/s (default 64)")
-    parser.add_argument("--max-context-tokens", type=int, default=131072)
+    parser.add_argument("--max-context-tokens", type=int, default=129000)
     parser.add_argument("--output-dir", default=".")
     args = parser.parse_args()
     if not np.isfinite(args.beta) or args.beta < 0:

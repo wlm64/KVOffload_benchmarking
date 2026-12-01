@@ -22,7 +22,7 @@ set -Eeuo pipefail
 
 # =================== CONFIGURATION ====================
 REQUEST_RATES=("inf")          # e.g. ("10" "25" "50")
-DATASETS=("mooncake")          # sharegpt, mooncake, narrativeqa, docfinqa
+DATASETS=("sharegpt")          # sharegpt, mooncake, narrativeqa, docfinqa
 BETAS=( "1" "5" "10")
 RUNS=(1 2)
 
