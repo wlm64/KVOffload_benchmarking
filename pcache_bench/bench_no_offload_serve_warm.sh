@@ -48,6 +48,7 @@ for K in "${context_tokens[@]}"; do
       --extra-body '{"add_special_tokens":false}' \
       --skip-chat-template \
       --result-dir "$LOG_DIR" \
+      --max-concurrency 50 \
       --result-filename "benchmark_results_${K}_${T}.json" \
       --save-result --save-detailed
 
