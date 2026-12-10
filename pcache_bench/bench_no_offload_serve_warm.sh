@@ -9,12 +9,12 @@ set -euo pipefail
 MODEL="${MODEL:-Qwen/Qwen3-235B-A22B-Instruct-2507}"
 BASE_URL="${BASE_URL:-http://127.0.0.1:8000}"
 API_KEY="${OPENAI_API_KEY:-EMPTY}"
-NUM_PROMPTS="${NUM_PROMPTS:-1000}"
+NUM_PROMPTS="${NUM_PROMPTS:-250}"
 BLOCK_SIZE="${BLOCK_SIZE:-16}"
 DATASET_ROOT="${DATASET_ROOT:-offload_datasets}"
 LOG_ROOT="${LOG_ROOT:-kv_no_offload_warm}"
 # Override via Bash arrays below for your model's max context and GPU capacity.
-context_tokens=(128 256 512) #(1024 2048 4096 8192 16384 32768 65536)
+context_tokens=(0) #(1024 2048 4096 8192 16384 32768 65536)
 prefill_tokens=(64 128 256 512 1024 2048)
 
 for K in "${context_tokens[@]}"; do
