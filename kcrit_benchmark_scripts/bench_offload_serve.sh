@@ -6,10 +6,10 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 # =================== CONFIGURATION ====================
 
 # Model currently served by vLLM (one server/model per invocation).
-MODEL="meta-llama/Llama-3.1-70B-Instruct"
-MODEL_KEY="llama70b"  # Must match the model above in dump_kcrit.py.
-# MODEL="Qwen/Qwen3-235B-A22B-Instruct-2507"
-# MODEL_KEY="qwen235b"
+# MODEL="meta-llama/Llama-3.1-70B-Instruct"
+# MODEL_KEY="llama70b"  # Must match the model above in dump_kcrit.py.
+MODEL="Qwen/Qwen3-235B-A22B-Instruct-2507"
+MODEL_KEY="qwen235b"
 
 # Same analytical defaults as dump_kcrit.py; change for the measured platform.
 COMPUTE_TFLOPS=600
@@ -21,7 +21,7 @@ SWEEP_STEPS=8        # Target points, excluding K=0 baseline
 MIN_FACTOR=0.1
 MAX_FACTOR=10
 CENTER_POWER=1       # 1=log spaced; 2=denser around kcrit
-INTEGER_RATIO=1      # 1: K/T integer; 0: allow fractional ratios (K still integer)
+INTEGER_RATIO=0      # 1: K/T integer; 0: allow fractional ratios (K still integer)
 INCLUDE_ZERO=1
 CHUNK_SIZE=64       # MUST match LMCache server; set 64 for finer alignment
 BLOCK_SIZE=16        # MUST match vLLM server
@@ -31,7 +31,7 @@ SEED=42
 PRIME_PREFIX=1      # Preload shared prefix before each measured benchmark
 PRIME_WAIT=1        # Seconds to allow asynchronous store to finish
 SERVER_BASE_URL="http://127.0.0.1:8000"
-prefill_tokens=("64" "128" "256" "512" "1024" "2048")
+prefill_tokens=("512" "1024")
 
 DATASET="custom"
 NUM_PROMPTS=250
@@ -40,7 +40,7 @@ MAX_CONCURRENCY=50
 
 POWER_INTERVAL_MS=200
 
-LOG_ROOT="kv_offload_serve_H200_kcrit"
+LOG_ROOT="kv_offload_serve_H200_kcrit_rerun"
 DATASET_ROOT="offload_datasets_kcrit"
 
 PCIE_MONITOR="./monitor_pcie.py"

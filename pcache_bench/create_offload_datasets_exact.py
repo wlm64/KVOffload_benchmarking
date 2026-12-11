@@ -43,7 +43,7 @@ def main():
     ap.add_argument("--prefill-tokens", type=int, required=True, help="T, new tokens")
     ap.add_argument("--num-prompts", type=int, default=200)
     ap.add_argument("--block-size", type=int, default=16)
-    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--output-root", default="offload_datasets")
     args = ap.parse_args()
     K, T = args.context_tokens, args.prefill_tokens

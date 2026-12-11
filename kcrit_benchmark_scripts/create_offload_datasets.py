@@ -167,7 +167,7 @@ def main():
     p.add_argument('--max-model-len', type=int, default=131072)
     p.add_argument('--output-len', type=int, default=1)
     p.add_argument('--num-prompts', type=int, default=250)
-    p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--seed', type=int, default=1)
     p.add_argument('--add-special-tokens', type=int, choices=(0,1), default=1)
     p.add_argument('--output-dir', type=Path, required=True)
     p.add_argument('--plan-only', action='store_true')
