@@ -31,7 +31,9 @@ GPU_TIER=""                    # REQUIRED: --gpu H200 or --gpu B200
 NUM_PROMPTS=5000               # rows sampled by prompt generator; each split may be smaller
 OUTPUT_LEN=1
 SEED=1
-COMPUTE_TFLOPS=2250          # B200 model used for routing threshold
+PEAK_COMPUTE_TFLOPS=2250     # B200 peak/reference rate used for routing
+LLAMA_COMPUTE_EFFICIENCY=0.70 # Fraction of peak for LLaMA
+QWEN_COMPUTE_EFFICIENCY=0.45  # Fraction of peak for Qwen
 BANDWIDTH_GBPS=30            # B200 host->GPU bandwidth used for routing threshold
 PROMPT_GENERATOR="./split_prompts_by_kcrit.py"
 PROMPT_DIR="./synthetic_prompts"
@@ -80,6 +82,23 @@ while (($#)); do
         *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
     esac
 done
+
+# Select model-specific effective B200 compute throughput after parsing --model.
+case "${MODEL_KEY,,}" in
+    llama*) COMPUTE_EFFICIENCY="$LLAMA_COMPUTE_EFFICIENCY" ;;
+    qwen*)  COMPUTE_EFFICIENCY="$QWEN_COMPUTE_EFFICIENCY" ;;
+    *) echo "ERROR: No compute efficiency configured for model: $MODEL_KEY" >&2; exit 2 ;;
+esac
+
+COMPUTE_TFLOPS="$(python - "$PEAK_COMPUTE_TFLOPS" "$COMPUTE_EFFICIENCY" <<'PY'
+import sys
+
+peak, efficiency = map(float, sys.argv[1:])
+if not (0 < efficiency <= 1 and 0 < peak < float("inf")):
+    sys.exit("ERROR: Peak throughput must be positive and efficiency must be in (0, 1].")
+print(f"{peak * efficiency:.12g}")
+PY
+)"
 
 case "$GPU_TIER" in
     H200) SPLIT="memory" ;;
@@ -149,7 +168,7 @@ for dataset in "${DATASETS[@]}"; do
     for beta in "${BETAS[@]}"; do
         base="$(prompt_prefix "$dataset" "$beta")"
         if (( GENERATE_PROMPTS )); then
-            echo "Generating dataset=$dataset model=$MODEL_KEY beta=$beta"
+            echo "Generating dataset=$dataset model=$MODEL_KEY beta=$beta compute_tflops=$COMPUTE_TFLOPS"
             python "$PROMPT_GENERATOR" \
                 --dataset "$dataset" \
                 --model "$MODEL_KEY" \
@@ -268,7 +287,7 @@ benchmark_one() {
 }
 
 printf '\nModel: %s (%s)\nGPU: %s -> %s split\n' "$MODEL_KEY" "$MODEL_HF" "$GPU_TIER" "$SPLIT"
-echo "B200 routing model: ${COMPUTE_TFLOPS} TFLOP/s, ${BANDWIDTH_GBPS} GB/s"
+echo "B200 routing model: ${COMPUTE_TFLOPS} effective TFLOP/s (peak=${PEAK_COMPUTE_TFLOPS}, efficiency=${COMPUTE_EFFICIENCY}), ${BANDWIDTH_GBPS} GB/s"
 echo "Baselines run once per (run, dataset, rate), not once per beta."
 
 for run in "${RUNS[@]}"; do
