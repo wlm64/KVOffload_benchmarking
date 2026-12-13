@@ -43,6 +43,13 @@ SCHEDULER_LOG_SRC="/home/ec2-user/test_scheduler_trace.log"
 GENERATE_PROMPTS=1
 CHECK_SERVER_MODEL=1
 SAVE_DETAILED=1
+WARMUP_ENABLED=1               # Prime only the intended shared context before each case
+WARMUP_SETTLE_SEC=5            # Allow asynchronous CPU stores to finish (not a guarantee)
+WARMUP_TIMEOUT_SEC=1800        # Timeout for a long prefix prefill
+RESET_CACHE_BEFORE_CASE=1      # Clear previous measured suffixes (dedicated servers only)
+RESET_GPU_AFTER_WARMUP=0       # Set to 1 if GPU prefix caching is enabled; eager offload only
+CACHE_RESET_RETRIES=15
+CACHE_RESET_RETRY_SEC=2
 # =====================================================
 
 usage() {
@@ -53,7 +60,9 @@ Options:
   --gpu H200|B200       H200 runs memory split; B200 runs compute split (required)
   --model KEY           Generator model key, e.g. qwen235b, llama70b (default qwen235b)
   --server-url URL      vLLM API base URL (default http://127.0.0.1:8000)
-  --skip-generate       Reuse existing JSONL splits instead of regenerating
+  --skip-generate       Reuse existing JSONL splits (and warmup files)
+  --skip-warmup         Disable prefix warmup
+  --skip-cache-reset    Do not clear caches before each case (may contaminate results)
   --skip-model-check    Do not verify the /v1/models server model ID
   --help                Show this message
 
@@ -77,6 +86,8 @@ while (($#)); do
             [[ $# -ge 2 ]] || { echo "Missing --server-url argument" >&2; exit 2; }
             SERVER_BASE_URL="$2"; shift 2 ;;
         --skip-generate) GENERATE_PROMPTS=0; shift ;;
+        --skip-warmup) WARMUP_ENABLED=0; shift ;;
+        --skip-cache-reset) RESET_CACHE_BEFORE_CASE=0; shift ;;
         --skip-model-check) CHECK_SERVER_MODEL=0; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
@@ -179,7 +190,11 @@ for dataset in "${DATASETS[@]}"; do
                 --bandwidth-gbps "$BANDWIDTH_GBPS" \
                 --output-dir "$PROMPT_DIR"
         fi
-        for suffix in "" "_compute" "_memory"; do
+        suffixes=("" "_compute" "_memory")
+        if (( WARMUP_ENABLED )); then
+            suffixes+=("_warmup" "_compute_warmup" "_memory_warmup")
+        fi
+        for suffix in "${suffixes[@]}"; do
             [[ -f "${base}${suffix}.jsonl" ]] || {
                 echo "Missing prompt file: ${base}${suffix}.jsonl" >&2; exit 1;
             }
@@ -207,6 +222,83 @@ cleanup_monitors() {
 trap cleanup_monitors EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Use the development reset API on a dedicated benchmark server. Require an
+# explicit success response for external resets rather than silently accepting
+# a version that might ignore reset_external. A local-only legacy reset can
+# return an empty body. No reset is performed while requests are running.
+reset_case_cache() {
+    local external="$1" response attempt
+    for ((attempt=1; attempt<=CACHE_RESET_RETRIES; attempt++)); do
+        if response="$(curl -fsS --max-time 60 -X POST \
+            "${SERVER_BASE_URL}/reset_prefix_cache?reset_external=${external}")" &&
+            python -c 'import json, sys
+body, external = sys.argv[1:]
+if not body.strip():
+    sys.exit(0 if external == "false" else 1)
+try:
+    sys.exit(0 if json.loads(body).get("success") is True else 1)
+except (ValueError, AttributeError):
+    sys.exit(1)
+' "$response" "$external"; then
+            echo "Cache reset succeeded (reset_external=${external})"
+            return 0
+        fi
+        echo "Cache reset not confirmed (attempt ${attempt}/${CACHE_RESET_RETRIES})" >&2
+        if (( attempt < CACHE_RESET_RETRIES )); then sleep "$CACHE_RESET_RETRY_SEC"; fi
+    done
+    echo "ERROR: Cache reset failed. Enable VLLM_SERVER_DEV_MODE=1 on a dedicated server and check connector support." >&2
+    echo "For older versions, clear both caches separately or use --skip-cache-reset only if intentional." >&2
+    return 1
+}
+
+warmup_one() {
+    local dataset_path="$1" case_name="$2"
+    local warmup_path="${dataset_path%.jsonl}_warmup.jsonl"
+    local warmup_log="${LOG_DIR}/warmup_${case_name}.log"
+
+    [[ -f "$warmup_path" ]] || { echo "ERROR: Missing $warmup_path" >&2; return 1; }
+    if [[ ! -s "$warmup_path" ]]; then
+        echo "No nonempty shared context to warm: $warmup_path"
+        return 0
+    fi
+    echo "Priming CPU KV cache from $warmup_path (prefix only)"
+    # Direct raw completion request: no readiness probe, no cache salt, no
+    # measured suffix. Wait for the entire response before proceeding.
+    if ! python - "$SERVER_BASE_URL" "$MODEL_HF" "$warmup_path" "$WARMUP_TIMEOUT_SEC" <<'PYWARM' | tee "$warmup_log"
+import json
+import os
+import sys
+import urllib.request
+
+base_url, model, path, timeout = sys.argv[1:]
+with open(path, encoding="utf-8") as f:
+    for line in f:
+        prompt = json.loads(line)["prompt"]
+        payload = {"model": model, "prompt": prompt, "max_tokens": 1,
+                   "temperature": 0, "stream": False}
+        headers = {"Content-Type": "application/json"}
+        if os.environ.get("OPENAI_API_KEY"):
+            headers["Authorization"] = "Bearer " + os.environ["OPENAI_API_KEY"]
+        req = urllib.request.Request(base_url + "/v1/completions",
+                                     data=json.dumps(payload).encode(), headers=headers)
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            result = json.load(resp)
+        if not result.get("choices") or result.get("error"):
+            raise RuntimeError(f"Warmup completion failed: {result}")
+        print("Warmup completed:", json.dumps(result.get("usage", {})), flush=True)
+PYWARM
+    then
+        echo "ERROR: Warmup request failed; see $warmup_log" >&2
+        return 1
+    fi
+    sleep "$WARMUP_SETTLE_SEC"
+    if (( RESET_GPU_AFTER_WARMUP )); then
+        # Keep external/CPU cache intact. Only meaningful with eager offload.
+        reset_case_cache false
+    fi
+    echo "Warmup finished: $warmup_log"
+}
 
 benchmark_one() {
     local run="$1" dataset="$2" rate="$3" beta="$4" kind="$5" dataset_path="$6"
@@ -240,6 +332,17 @@ benchmark_one() {
         mv "$SCHEDULER_LOG_SRC" "${LOG_DIR}/scheduler_preexisting_$(date +%s%N).log"
     fi
 
+    if (( RESET_CACHE_BEFORE_CASE )); then
+        reset_case_cache true
+    fi
+    if (( WARMUP_ENABLED )); then
+        warmup_one "$dataset_path" "$case_name"
+        # The measured scheduler trace must not contain warmup requests.
+        if [[ -f "$SCHEDULER_LOG_SRC" ]]; then
+            mv "$SCHEDULER_LOG_SRC" "${LOG_DIR}/scheduler_warmup_${case_name}.log"
+        fi
+    fi
+
     nvidia-smi --query-gpu=utilization.gpu,utilization.memory,power.draw \
         --format=csv --loop-ms=200 > "$power_log" &
     NSMI_PID1=$!
@@ -255,6 +358,11 @@ benchmark_one() {
     # prevents oversampling when the compute/memory partitions are < N.
     if vllm bench serve \
         --base-url "$SERVER_BASE_URL" \
+        --backend openai \
+        --endpoint /v1/completions \
+        --skip-chat-template \
+        --ready-check-timeout-sec 0 \
+        --num-warmups 0 \
         --model "$MODEL_HF" \
         --dataset-name custom \
         --dataset-path "$dataset_path" \
@@ -288,6 +396,7 @@ benchmark_one() {
 
 printf '\nModel: %s (%s)\nGPU: %s -> %s split\n' "$MODEL_KEY" "$MODEL_HF" "$GPU_TIER" "$SPLIT"
 echo "B200 routing model: ${COMPUTE_TFLOPS} effective TFLOP/s (peak=${PEAK_COMPUTE_TFLOPS}, efficiency=${COMPUTE_EFFICIENCY}), ${BANDWIDTH_GBPS} GB/s"
+echo "Warmup=${WARMUP_ENABLED}; reset before case=${RESET_CACHE_BEFORE_CASE}; GPU reset after warmup=${RESET_GPU_AFTER_WARMUP}"
 echo "Baselines run once per (run, dataset, rate), not once per beta."
 
 for run in "${RUNS[@]}"; do
