@@ -101,11 +101,15 @@ def kappa_crit(prefill_tokens, model, compute_tflops, bandwidth_gbps):
     )
 
 
+def make_context(K):
+    return "Hi" * max(K - 1, 0)
+
+
 def make_prompt(K, T, rng):
     """Preserve the original text-generation convention for comparability."""
     question_words = rng.choice(VOCAB_WORDS, size=max(T - 1, 0))
     question = " ".join(question_words)
-    context = "Hi" * max(K - 1, 0)
+    context = make_context(K)
     return f"{context} {question}".strip()
 
 
@@ -187,6 +191,9 @@ def run(args):
             "compute": Path(f"{base}_compute.jsonl"),
             "memory": Path(f"{base}_memory.jsonl"),
             "classification": Path(f"{base}_classification.csv"),
+            "all_warmup": Path(f"{base}_warmup.jsonl"),
+            "compute_warmup": Path(f"{base}_compute_warmup.jsonl"),
+            "memory_warmup": Path(f"{base}_memory_warmup.jsonl"),
         }
 
         # Write a classification CSV for each beta; this is inexpensive compared
@@ -201,6 +208,21 @@ def run(args):
         c, m = counts[beta]
         print(f"  beta={beta:g}: compute={c} ({c/max(n,1):.1%}), "
               f"memory={m} ({m/max(n,1):.1%})", flush=True)
+
+    # All synthetic contexts are nested prefixes of "Hi" repeated K-1 times.
+    # One longest context per split is sufficient; never include question text.
+    # Empty splits and splits with no nonempty context get empty warmup files.
+    for beta in betas:
+        mask = is_memory[beta]
+        for kind, rows in (("all", sampled), ("compute", sampled[~mask]),
+                           ("memory", sampled[mask])):
+            max_k = int(rows["K"].max()) if len(rows) else 0
+            context = make_context(max_k)
+            target = paths[beta][f"{kind}_warmup"]
+            tmp = target.with_name(target.name + ".tmp")
+            write_jsonl(tmp, [{"prompt": context}] if context else [])
+            os.replace(tmp, target)
+            print(f"  beta={beta:g} {kind}: warmup max K={max_k:,}", flush=True)
 
     rng = np.random.default_rng(args.seed)
     first_beta = betas[0]
