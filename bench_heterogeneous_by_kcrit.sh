@@ -24,7 +24,7 @@ set -Eeuo pipefail
 REQUEST_RATES=("inf")          # e.g. ("10" "25" "50")
 DATASETS=("sharegpt")          # sharegpt, mooncake, narrativeqa, docfinqa
 BETAS=( ".1" "1" "10")
-RUNS=(1 2)
+RUNS=(1 2 3)
 
 MODEL_KEY="qwen235b"           # must exist in generator MODELS
 GPU_TIER=""                    # REQUIRED: --gpu H200 or --gpu B200
