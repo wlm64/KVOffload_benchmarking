@@ -8,6 +8,7 @@
 #
 # Usage:
 #   bash bench_heterogeneous_by_kcrit.sh --gpu H200 --model qwen235b
+#   bash bench_heterogeneous_by_kcrit.sh --gpu H200 --model llama70b
 #   bash bench_heterogeneous_by_kcrit.sh --gpu B200 --model llama70b
 #   bash bench_heterogeneous_by_kcrit.sh --gpu H200 --skip-generate
 #   bash bench_heterogeneous_by_kcrit.sh --gpu B200 --skip-model-check
@@ -22,7 +23,7 @@ set -Eeuo pipefail
 
 # =================== CONFIGURATION ====================
 REQUEST_RATES=("inf")          # e.g. ("10" "25" "50")
-DATASETS=("sharegpt" "mooncake")          # sharegpt, mooncake, narrativeqa, docfinqa
+DATASETS=("sharemoon" "mooncake" "sharegpt")          # sharegpt, mooncake, narrativeqa, docfinqa
 BETAS=( ".1" "1" "10")
 RUNS=(1 2 3)
 

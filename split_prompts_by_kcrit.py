@@ -15,6 +15,9 @@ B200 default platform numbers (4.5 PFLOP/s, 64 GB/s) follow the analytical
 assumptions in the paper, NOT independently calibrated dense effective rates.
 Override both on the command line for a measured B200 setup.
 
+The sharemoon dataset samples equal numbers of eligible ShareGPT and Mooncake
+rows without replacement and alternates them in the unsplit output.
+
 Synthetic prompt construction is intentionally similar to the original script.
 The CSV K/T values drive classification; they are NOT guaranteed to exactly
 match text tokenization of the generated prompts. Validate server-side token
@@ -135,13 +138,8 @@ def get_betas(args):
     return betas
 
 
-def run(args):
-    input_path = Path(args.csv_path or DATASETS[args.dataset])
-    model = MODELS[args.model]
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    betas = get_betas(args)
-
+def load_dataset(input_path):
+    """Load and clean a source CSV using the original validation rules."""
     df = pd.read_csv(input_path)
     required = {"context_tokens", "question_tokens"}
     if not required.issubset(df.columns):
@@ -151,6 +149,45 @@ def run(args):
     df["question_tokens"] = pd.to_numeric(df["question_tokens"], errors="coerce")
     df = df.dropna(subset=["context_tokens", "question_tokens"])
     df = df[(df["context_tokens"] >= 0) & (df["question_tokens"] > 0)]
+    return df
+
+
+def sample_sharemoon(args):
+    """Sample an exact 50/50 mix and interleave ShareGPT and Mooncake rows."""
+    if args.N % 2:
+        raise ValueError("--dataset sharemoon requires an even --N for an exact 50/50 split")
+    if args.csv_path is not None:
+        raise ValueError("For sharemoon, use --sharegpt-csv-path and --mooncake-csv-path instead of --csv-path")
+    source_paths = {
+        "sharegpt": Path(args.sharegpt_csv_path or DATASETS["sharegpt"]),
+        "mooncake": Path(args.mooncake_csv_path or DATASETS["mooncake"]),
+    }
+    half = args.N // 2
+    samples = []
+    for i, (source, path) in enumerate(source_paths.items()):
+        df = load_dataset(path)
+        # Filter before sampling so rejected lengths cannot skew the mixture.
+        df = df[np.isfinite(df["context_tokens"]) & np.isfinite(df["question_tokens"])].copy()
+        df = df[(df["context_tokens"] + df["question_tokens"] < args.max_context_tokens)
+                & (df["question_tokens"] >= 1)]
+        if len(df) < half:
+            raise ValueError(f"sharemoon requires {half} eligible {source} rows; {path} has only {len(df)}")
+        part = df.sample(n=half, replace=False, random_state=(args.seed + i) % (2**32)).copy()
+        part["source_dataset"] = source
+        part["_sharemoon_order"] = np.arange(half) * 2 + i
+        samples.append(part)
+    sampled = (pd.concat(samples, ignore_index=True)
+               .sort_values("_sharemoon_order")
+               .drop(columns="_sharemoon_order")
+               .reset_index(drop=True))
+    return sampled, " + ".join(str(p) for p in source_paths.values())
+
+
+def sample_dataset(args):
+    if args.dataset == "sharemoon":
+        return sample_sharemoon(args)
+    input_path = Path(args.csv_path or DATASETS[args.dataset])
+    df = load_dataset(input_path)
     if len(df) < args.N:
         raise ValueError(f"Requested {args.N} samples but {input_path} has only {len(df)} valid rows")
 
@@ -158,6 +195,15 @@ def run(args):
     sampled = sampled[
         (sampled["context_tokens"] + sampled["question_tokens"]) < args.max_context_tokens
     ].copy()
+    return sampled, input_path
+
+
+def run(args):
+    model = MODELS[args.model]
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    betas = get_betas(args)
+    sampled, input_path = sample_dataset(args)
     sampled["K"] = sampled["context_tokens"].astype(int)
     sampled["T"] = sampled["question_tokens"].astype(int)
     sampled = sampled[sampled["T"] > 0].copy()
@@ -170,6 +216,10 @@ def run(args):
     print(f"Input: {input_path} | model: {args.model} ({model['hf_id']})", flush=True)
     print(f"B200 model: {args.compute_tflops:g} TFLOP/s; {args.bandwidth_gbps:g} GB/s", flush=True)
     print(f"Samples retained: {n}/{args.N}; betas={betas}", flush=True)
+    if args.dataset == "sharemoon":
+        print("Source mix: " + ", ".join(
+            f"{source}={count:,}" for source, count in sampled["source_dataset"].value_counts().items()
+        ), flush=True)
     if n:
         print(f"Max K={sampled['K'].max():,}; Max T={sampled['T'].max():,}; "
               f"Total K={sampled['K'].sum():,}; Total T={sampled['T'].sum():,}", flush=True)
@@ -198,7 +248,10 @@ def run(args):
 
         # Write a classification CSV for each beta; this is inexpensive compared
         # with constructing long synthetic prompt text.
-        report = sampled[["K", "T", "kappa_ratio", "kappa_crit"]].copy()
+        report_columns = ["K", "T", "kappa_ratio", "kappa_crit"]
+        if args.dataset == "sharemoon":
+            report_columns.insert(0, "source_dataset")
+        report = sampled[report_columns].copy()
         report["threshold"] = threshold
         report["tier"] = np.where(mask, "memory", "compute")
         path = paths[beta]["classification"]
@@ -281,13 +334,15 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--dataset", choices=DATASETS, default="sharegpt")
+    parser.add_argument("--dataset", choices=[*DATASETS, "sharemoon"], default="sharegpt")
     parser.add_argument("--csv-path", default=None, help="Override the dataset CSV path")
+    parser.add_argument("--sharegpt-csv-path", default=None, help="Override ShareGPT CSV for sharemoon")
+    parser.add_argument("--mooncake-csv-path", default=None, help="Override Mooncake CSV for sharemoon")
     parser.add_argument("--model", choices=MODELS, default="qwen235b", help="Choose model-specific parameters")
     parser.add_argument("--beta", type=float, default=1.0, help="Single multiple of per-request B200 kappa_crit(T)")
     parser.add_argument("--betas", default=None, help="Comma-separated beta sweep, e.g. 0.5,1,2,5,10 (prompts generated only once)")
     parser.add_argument("--progress-every", type=int, default=100, help="Print progress every N generated prompts (0 disables)")
-    parser.add_argument("--N", type=int, default=5000, help="Number of CSV rows to sample before length filtering")
+    parser.add_argument("--N", type=int, default=5000, help="Number of rows to sample (before filtering for single datasets; exact even total for sharemoon)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--compute-tflops", type=float, default=4500.0,
                         help="B200 modeled compute throughput in TFLOP/s (default 4500)")
