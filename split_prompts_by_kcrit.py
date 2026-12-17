@@ -7,10 +7,12 @@ Otherwise it goes to the compute-oriented B200 tier.
 
 The analytic model is
     F_pf(K, T) = 2 * N_active + A * (K + T / 2)
-    kappa_crit(T) = BW * (2*N_active + A*T/2) / (B_kv*C_eff - A*T*BW)
+    kappa_crit(T) = BW * (2*N_active + A*T/2) / (R*B_kv*C_eff - A*T*BW)
 A non-positive denominator means no finite transfer-dominated crossover:
     kappa_crit(T) = +inf.
 
+R = max(1, TP / KV heads) for independently retrieved KV replicas.
+Compute and bandwidth are per GPU; their ideal TP factors cancel.
 B200 default platform numbers (4.5 PFLOP/s, 64 GB/s) follow the analytical
 assumptions in the paper, NOT independently calibrated dense effective rates.
 Override both on the command line for a measured B200 setup.
@@ -51,25 +53,29 @@ MODELS = {
         "hf_id": "Qwen/Qwen3-235B-A22B-Instruct-2507",
         "active_params": 22e9,
         "attention_A": 3_080_192,
-        "kv_bytes_per_token": 192_000,
+        "kv_bytes_per_token": 192_512,
+        "kv_heads": 4,
     },
     "llama70b": {
         "hf_id": "meta-llama/Llama-3.1-70B-Instruct",
         "active_params": 70e9,
         "attention_A": 2_621_440,
-        "kv_bytes_per_token": 328_000,
+        "kv_bytes_per_token": 327_680,
+        "kv_heads": 8,
     },
     "llama405b": {
         "hf_id": "meta-llama/Llama-3.1-405B-Instruct",
         "active_params": 405e9,
         "attention_A": 8_257_536,
-        "kv_bytes_per_token": 516_000,
+        "kv_bytes_per_token": 516_096,
+        "kv_heads": 8,
     },
     "qwen30b": {
         "hf_id": "Qwen/Qwen3-30B-A3B-Instruct-2507",
         "active_params": 3.3e9,
         "attention_A": 786_432,
-        "kv_bytes_per_token": 98_000,
+        "kv_bytes_per_token": 98_304,
+        "kv_heads": 4,
     },
 }
 
@@ -86,12 +92,20 @@ VOCAB_WORDS = (
 ).split()
 
 
-def kappa_crit(prefill_tokens, model, compute_tflops, bandwidth_gbps):
+def kv_replication(model, tp):
+    """Uniform GQA head sharding with independent per-rank KV retrieval."""
+    heads = model["kv_heads"]
+    if not isinstance(tp, (int, np.integer)) or tp < 1 or max(heads, tp) % min(heads, tp):
+        raise ValueError(f"--tp must be positive and divide or be a multiple of {heads} KV heads")
+    return max(1, tp // heads)
+
+
+def kappa_crit(prefill_tokens, model, compute_tflops, bandwidth_gbps, tp=8):
     """Compute request-specific crossover; return inf if no finite positive crossover."""
     T = np.asarray(prefill_tokens, dtype=float)
     N = model["active_params"]
     A = model["attention_A"]
-    B_kv = model["kv_bytes_per_token"]
+    B_kv = model["kv_bytes_per_token"] * kv_replication(model, tp)
     C_eff = compute_tflops * 1e12
     BW = bandwidth_gbps * 1e9
     denominator = B_kv * C_eff - A * T * BW
@@ -200,6 +214,7 @@ def sample_dataset(args):
 
 def run(args):
     model = MODELS[args.model]
+    replication = kv_replication(model, args.tp)
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     betas = get_betas(args)
@@ -209,12 +224,13 @@ def run(args):
     sampled = sampled[sampled["T"] > 0].copy()
     sampled["kappa_ratio"] = sampled["K"] / sampled["T"]
     sampled["kappa_crit"] = kappa_crit(
-        sampled["T"].to_numpy(), model, args.compute_tflops, args.bandwidth_gbps
+        sampled["T"].to_numpy(), model, args.compute_tflops, args.bandwidth_gbps, tp=args.tp
     )
 
     n = len(sampled)
     print(f"Input: {input_path} | model: {args.model} ({model['hf_id']})", flush=True)
-    print(f"B200 model: {args.compute_tflops:g} TFLOP/s; {args.bandwidth_gbps:g} GB/s", flush=True)
+    print(f"TP={args.tp}, KV heads={model['kv_heads']}, KV replication={replication}x", flush=True)
+    print(f"B200 model per GPU: {args.compute_tflops:g} TFLOP/s; {args.bandwidth_gbps:g} GB/s", flush=True)
     print(f"Samples retained: {n}/{args.N}; betas={betas}", flush=True)
     if args.dataset == "sharemoon":
         print("Source mix: " + ", ".join(
@@ -252,6 +268,13 @@ def run(args):
         if args.dataset == "sharemoon":
             report_columns.insert(0, "source_dataset")
         report = sampled[report_columns].copy()
+        report["tp"] = args.tp
+        report["kv_heads"] = model["kv_heads"]
+        report["kv_replication"] = replication
+        report["effective_kv_bytes_per_token"] = model["kv_bytes_per_token"] * replication
+        report["compute_tflops_per_gpu"] = args.compute_tflops
+        report["bandwidth_gbps_per_gpu"] = args.bandwidth_gbps
+        report["beta"] = beta
         report["threshold"] = threshold
         report["tier"] = np.where(mask, "memory", "compute")
         path = paths[beta]["classification"]
@@ -344,10 +367,12 @@ def main():
     parser.add_argument("--progress-every", type=int, default=100, help="Print progress every N generated prompts (0 disables)")
     parser.add_argument("--N", type=int, default=5000, help="Number of rows to sample (before filtering for single datasets; exact even total for sharemoon)")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--tp", type=int, default=8,
+                        help="Tensor parallel degree used for KV replication (default 8)")
     parser.add_argument("--compute-tflops", type=float, default=4500.0,
-                        help="B200 modeled compute throughput in TFLOP/s (default 4500)")
+                        help="B200 per-GPU modeled compute throughput in TFLOP/s (default 4500)")
     parser.add_argument("--bandwidth-gbps", type=float, default=64.0,
-                        help="B200 unidirectional KV-loading bandwidth in GB/s (default 64)")
+                        help="B200 per-GPU unidirectional KV-loading bandwidth in GB/s (default 64)")
     parser.add_argument("--max-context-tokens", type=int, default=129000)
     parser.add_argument("--output-dir", default=".")
     args = parser.parse_args()

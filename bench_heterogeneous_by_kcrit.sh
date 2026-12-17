@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run per-request kappa_crit(T) splits from split_prompts_by_kcrit.py.
+# Run per-request kappa_crit(T) splits from split_prompts_by_kcrit_tp.py.
 #
 #  H200: benchmark the *_memory.jsonl split.
 #  B200: benchmark the *_compute.jsonl split.
@@ -7,11 +7,11 @@
 #        the homogeneous (all-requests-on-this-GPU) baseline, once/run/rate.
 #
 # Usage:
-#   bash bench_heterogeneous_by_kcrit.sh --gpu H200 --model qwen235b
-#   bash bench_heterogeneous_by_kcrit.sh --gpu H200 --model llama70b
-#   bash bench_heterogeneous_by_kcrit.sh --gpu B200 --model llama70b
-#   bash bench_heterogeneous_by_kcrit.sh --gpu H200 --skip-generate
-#   bash bench_heterogeneous_by_kcrit.sh --gpu B200 --skip-model-check
+#   bash bench_heterogeneous_by_kcrit_tp.sh --gpu H200 --model qwen235b
+#   bash bench_heterogeneous_by_kcrit_tp.sh --gpu H200 --model llama70b
+#   bash bench_heterogeneous_by_kcrit_tp.sh --gpu B200 --model llama70b
+#   bash bench_heterogeneous_by_kcrit_tp.sh --gpu H200 --skip-generate
+#   bash bench_heterogeneous_by_kcrit_tp.sh --gpu B200 --skip-model-check
 #
 # Before launching, start vllm serve with the SAME canonical model ID obtained
 # from the generator's MODELS dictionary, e.g.:
@@ -32,11 +32,12 @@ GPU_TIER=""                    # REQUIRED: --gpu H200 or --gpu B200
 NUM_PROMPTS=5000               # rows sampled by prompt generator; each split may be smaller
 OUTPUT_LEN=1
 SEED=1
+TP=8  # routing only; match the running server
 PEAK_COMPUTE_TFLOPS=2250     # B200 peak/reference rate used for routing
 LLAMA_COMPUTE_EFFICIENCY=0.70 # Fraction of peak for LLaMA
 QWEN_COMPUTE_EFFICIENCY=0.45  # Fraction of peak for Qwen
 BANDWIDTH_GBPS=30            # B200 host->GPU bandwidth used for routing threshold
-PROMPT_GENERATOR="./split_prompts_by_kcrit.py"
+PROMPT_GENERATOR="./split_prompts_by_kcrit_tp.py"
 PROMPT_DIR="./synthetic_prompts"
 LOG_ROOT="./logs2"
 SERVER_BASE_URL="http://127.0.0.1:8000"
@@ -55,10 +56,11 @@ CACHE_RESET_RETRY_SEC=2
 
 usage() {
     cat <<'EOF'
-Usage: bash bench_heterogeneous_by_kcrit.sh --gpu H200|B200 [options]
+Usage: bash bench_heterogeneous_by_kcrit_tp.sh --gpu H200|B200 [options]
 
 Options:
   --gpu H200|B200       H200 runs memory split; B200 runs compute split (required)
+  --tp N                Routing tensor parallel degree (default 8)
   --model KEY           Generator model key, e.g. qwen235b, llama70b (default qwen235b)
   --server-url URL      vLLM API base URL (default http://127.0.0.1:8000)
   --skip-generate       Reuse existing JSONL splits (and warmup files)
@@ -80,6 +82,9 @@ while (($#)); do
         --gpu)
             [[ $# -ge 2 ]] || { echo "Missing --gpu argument" >&2; exit 2; }
             GPU_TIER="$2"; shift 2 ;;
+        --tp)
+            [[ $# -ge 2 ]] || { echo "Missing --tp argument" >&2; exit 2; }
+            TP="$2"; shift 2 ;;
         --model)
             [[ $# -ge 2 ]] || { echo "Missing --model argument" >&2; exit 2; }
             MODEL_KEY="$2"; shift 2 ;;
@@ -94,6 +99,11 @@ while (($#)); do
         *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
     esac
 done
+
+[[ "$TP" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid --tp" >&2; exit 2; }
+# Keep new splits and results separate from pre-TP runs.
+PROMPT_DIR="${PROMPT_DIR}/tp${TP}"
+LOG_ROOT="${LOG_ROOT}/tp${TP}"
 
 # Select model-specific effective B200 compute throughput after parsing --model.
 case "${MODEL_KEY,,}" in
@@ -187,6 +197,7 @@ for dataset in "${DATASETS[@]}"; do
                 --beta "$beta" \
                 --N "$NUM_PROMPTS" \
                 --seed "$SEED" \
+                --tp "$TP" \
                 --compute-tflops "$COMPUTE_TFLOPS" \
                 --bandwidth-gbps "$BANDWIDTH_GBPS" \
                 --output-dir "$PROMPT_DIR"
@@ -396,9 +407,9 @@ benchmark_one() {
 }
 
 printf '\nModel: %s (%s)\nGPU: %s -> %s split\n' "$MODEL_KEY" "$MODEL_HF" "$GPU_TIER" "$SPLIT"
-echo "B200 routing model: ${COMPUTE_TFLOPS} effective TFLOP/s (peak=${PEAK_COMPUTE_TFLOPS}, efficiency=${COMPUTE_EFFICIENCY}), ${BANDWIDTH_GBPS} GB/s"
+echo "B200 routing model (TP=$TP): ${COMPUTE_TFLOPS} effective TFLOP/s (peak=${PEAK_COMPUTE_TFLOPS}, efficiency=${COMPUTE_EFFICIENCY}), ${BANDWIDTH_GBPS} GB/s"
 echo "Warmup=${WARMUP_ENABLED}; reset before case=${RESET_CACHE_BEFORE_CASE}; GPU reset after warmup=${RESET_GPU_AFTER_WARMUP}"
-echo "Baselines run once per (run, dataset, rate), not once per beta."
+#echo "Baselines run once per (run, dataset, rate), not once per beta."
 
 for run in "${RUNS[@]}"; do
     for dataset in "${DATASETS[@]}"; do
@@ -406,8 +417,8 @@ for run in "${RUNS[@]}"; do
             # Homogeneous baseline: all sampled requests for this same model,
             # on the current GPU. Since seed and N are identical across betas,
             # the unsplit file is identical across beta configurations.
-            base="$(prompt_prefix "$dataset" "${BETAS[0]}")"
-            benchmark_one "$run" "$dataset" "$rate" "${BETAS[0]}" "all" "${base}.jsonl"
+            # base="$(prompt_prefix "$dataset" "${BETAS[0]}")"
+            # benchmark_one "$run" "$dataset" "$rate" "${BETAS[0]}" "all" "${base}.jsonl"
 
             # H200 only benchmarks memory split; B200 only benchmarks compute.
             for beta in "${BETAS[@]}"; do
