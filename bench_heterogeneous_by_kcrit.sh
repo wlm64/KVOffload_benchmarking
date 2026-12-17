@@ -7,11 +7,11 @@
 #        the homogeneous (all-requests-on-this-GPU) baseline, once/run/rate.
 #
 # Usage:
-#   bash bench_heterogeneous_by_kcrit_tp.sh --gpu H200 --model qwen235b
-#   bash bench_heterogeneous_by_kcrit_tp.sh --gpu H200 --model llama70b
-#   bash bench_heterogeneous_by_kcrit_tp.sh --gpu B200 --model llama70b
-#   bash bench_heterogeneous_by_kcrit_tp.sh --gpu H200 --skip-generate
-#   bash bench_heterogeneous_by_kcrit_tp.sh --gpu B200 --skip-model-check
+#   bash bench_heterogeneous_by_kcrit.sh --gpu H200 --model qwen235b
+#   bash bench_heterogeneous_by_kcrit.sh --gpu H200 --model llama70b
+#   bash bench_heterogeneous_by_kcrit.sh --gpu B200 --model llama70b
+#   bash bench_heterogeneous_by_kcrit.sh --gpu H200 --skip-generate
+#   bash bench_heterogeneous_by_kcrit.sh --gpu B200 --skip-model-check
 #
 # Before launching, start vllm serve with the SAME canonical model ID obtained
 # from the generator's MODELS dictionary, e.g.:
@@ -37,7 +37,7 @@ PEAK_COMPUTE_TFLOPS=2250     # B200 peak/reference rate used for routing
 LLAMA_COMPUTE_EFFICIENCY=0.70 # Fraction of peak for LLaMA
 QWEN_COMPUTE_EFFICIENCY=0.45  # Fraction of peak for Qwen
 BANDWIDTH_GBPS=30            # B200 host->GPU bandwidth used for routing threshold
-PROMPT_GENERATOR="./split_prompts_by_kcrit_tp.py"
+PROMPT_GENERATOR="./split_prompts_by_kcrit.py"
 PROMPT_DIR="./synthetic_prompts"
 LOG_ROOT="./logs2"
 SERVER_BASE_URL="http://127.0.0.1:8000"
